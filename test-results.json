@@ -1,0 +1,186 @@
+{
+  "passed": 45,
+  "failed": 0,
+  "cases": [
+    {
+      "name": "single-file deployment serves the complete embedded mobile studio",
+      "status": "PASS"
+    },
+    {
+      "name": "health endpoint works and does not expose secrets",
+      "status": "PASS"
+    },
+    {
+      "name": "unauthorized API request is rejected",
+      "status": "PASS"
+    },
+    {
+      "name": "untrusted Origin is rejected",
+      "status": "PASS"
+    },
+    {
+      "name": "invalid JSON is rejected",
+      "status": "PASS"
+    },
+    {
+      "name": "oversized request is rejected by measured byte length",
+      "status": "PASS"
+    },
+    {
+      "name": "Arabic UTF-8 request size is measured in bytes, not JavaScript characters",
+      "status": "PASS"
+    },
+    {
+      "name": "missing DB binding returns a safe health result",
+      "status": "PASS"
+    },
+    {
+      "name": "missing Workers AI binding is reported during image generation",
+      "status": "PASS"
+    },
+    {
+      "name": "missing OpenRouter secret is detected",
+      "status": "PASS"
+    },
+    {
+      "name": "MCP current server discovery is accepted",
+      "status": "PASS"
+    },
+    {
+      "name": "MCP current tools/list works",
+      "status": "PASS"
+    },
+    {
+      "name": "MCP current tools/call works and uses MCP-Name header",
+      "status": "PASS"
+    },
+    {
+      "name": "MCP current rejects header mismatch",
+      "status": "PASS"
+    },
+    {
+      "name": "MCP requires correct Accept header and POST",
+      "status": "PASS"
+    },
+    {
+      "name": "legacy MCP initialize remains supported",
+      "status": "PASS"
+    },
+    {
+      "name": "D1 additive migration retains legacy project, job and asset rows",
+      "status": "PASS"
+    },
+    {
+      "name": "story generation creates project and episode",
+      "status": "PASS"
+    },
+    {
+      "name": "character profile is stored before planning and becomes a visual consistency lock",
+      "status": "PASS"
+    },
+    {
+      "name": "episode planner stores scenes using same episode id and applies saved character locks",
+      "status": "PASS"
+    },
+    {
+      "name": "FLUX image generation uses supported steps and JPEG output",
+      "status": "PASS"
+    },
+    {
+      "name": "Agnes video submission requires explicit billing acknowledgement",
+      "status": "PASS"
+    },
+    {
+      "name": "Agnes keyframe rejects local data URLs",
+      "status": "PASS"
+    },
+    {
+      "name": "Agnes rejects private and loopback media targets",
+      "status": "PASS"
+    },
+    {
+      "name": "Agnes text-to-video submits once and is truly idempotent",
+      "status": "PASS"
+    },
+    {
+      "name": "Agnes status polling stores completed remote video metadata",
+      "status": "PASS"
+    },
+    {
+      "name": "Fish Audio returns audio bytes and stores audio-track metadata",
+      "status": "PASS"
+    },
+    {
+      "name": "subtitle generation creates timed SRT rows",
+      "status": "PASS"
+    },
+    {
+      "name": "default music R2 endpoint requires auth, validates audio and supports PUT/GET/HEAD",
+      "status": "PASS"
+    },
+    {
+      "name": "Agnes img2video mode is rejected for the pinned Video 2.5 Flash model",
+      "status": "PASS"
+    },
+    {
+      "name": "export manifest is accurately marked not rendered",
+      "status": "PASS"
+    },
+    {
+      "name": "project_get retrieves all new project categories",
+      "status": "PASS"
+    },
+    {
+      "name": "Migrations can run again through a second D1 adapter without data loss",
+      "status": "PASS"
+    },
+    {
+      "name": "OpenRouter 401 is surfaced without pretending success",
+      "status": "PASS"
+    },
+    {
+      "name": "OpenRouter empty response is rejected",
+      "status": "PASS"
+    },
+    {
+      "name": "Agnes HTTP 429 failure is recorded and duplicate key is not resubmitted",
+      "status": "PASS"
+    },
+    {
+      "name": "Agnes missing video_id is rejected",
+      "status": "PASS"
+    },
+    {
+      "name": "Agnes GET polling retries a transient 429 response",
+      "status": "PASS"
+    },
+    {
+      "name": "Agnes completed status without URL is rejected",
+      "status": "PASS"
+    },
+    {
+      "name": "Agnes completed URL rejects private target",
+      "status": "PASS"
+    },
+    {
+      "name": "Fish Audio unauthorized failure is surfaced",
+      "status": "PASS"
+    },
+    {
+      "name": "Pinned FFmpeg assets are served same-origin through a strict allowlist",
+      "status": "PASS"
+    },
+    {
+      "name": "Studio renderer applies bounded Android upload sizes, fallback matrix and cleanup",
+      "status": "PASS"
+    },
+    {
+      "name": "FFmpeg browser renderer is embedded and loads pinned same-origin worker and core files",
+      "status": "PASS"
+    },
+    {
+      "name": "HTML app JavaScript parses",
+      "status": "PASS"
+    }
+  ]
+}

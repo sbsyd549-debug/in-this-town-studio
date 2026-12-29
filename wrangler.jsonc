@@ -1,0 +1,36 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/config-schema.json",
+  "name": "in-this-town-studio",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-29",
+  "workers_dev": true,
+  "keep_vars": true,
+  "ai": {
+    "binding": "AI"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "claude-supervisor-db",
+      "database_id": "REPLACE_WITH_EXISTING_D1_DATABASE_ID"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+
+  /*
+   * OPTIONAL R2:
+   * If you already created an R2 bucket and want persistent media/music,
+   * add "r2_buckets" before the final closing brace, for example:
+   *
+   * "r2_buckets": [
+   *   {
+   *     "binding": "MEDIA",
+   *     "bucket_name": "REPLACE_WITH_YOUR_EXISTING_R2_BUCKET_NAME"
+   *   }
+   * ]
+   *
+   * Do NOT create a new bucket or use a guessed bucket name.
+   */
+}
