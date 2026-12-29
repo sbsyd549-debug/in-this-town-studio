@@ -1,0 +1,677 @@
+
+
+const $ = (id) => document.getElementById(id);
+let projectId = null;
+let episodeId = null;
+let sceneRows = [];
+let sceneImages = new Map();
+let videoJobs = new Map();
+let videoRetryCounts = new Map();
+let subtitleText = "";
+let voiceBlob = null;
+let voiceSegments = []; let refImagesData = [];
+let defaultMusicBlob = null;
+let voiceObjectUrl = null;
+let ffmpegInstance = null;
+let outputUrl = null;
+
+function token() { return $("token").value.trim(); }
+function setStatus(id, message, cls = "") { const el = $(id); el.textContent = message; el.className = "status " + cls; }
+function mustConnect() { if (!token()) throw new Error("Enter the Supervisor token and connect first."); }
+// Adapted from Open-Generative-AI (formatError.js, referenceUrls.js, pendingGenerations.js, generationLifecycle.js)
+const PENDING_JOBS_KEY = "inThisTownPendingVideoJobs";
+const PENDING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const JOB_SUCCESS_STATUSES = new Set(["completed", "succeeded", "success"]);
+const JOB_FAILURE_STATUSES = new Set(["failed", "error", "cancelled", "canceled"]);
+function formatErrorMessage(err, fallback = "Generation failed") {
+  if (!err) return fallback;
+  let message = typeof err === "string" ? err : (err.message || fallback);
+  if (message.includes("{") && message.includes("}")) {
+    try {
+      const data = JSON.parse(message.slice(message.indexOf("{")));
+      if (typeof data.detail === "string") return data.detail;
+      if (typeof data.error?.message === "string") return data.error.message;
+      if (typeof data.message === "string") return data.message;
+    } catch {}
+  }
+  if (/\b402\b|INSUFFICIENT_CREDITS|insufficient credits/i.test(message)) return "Insufficient credits on provider account.";
+  if (/\b401\b/.test(message)) return "Authentication failed. Check your Supervisor token or API key.";
+  if (/\b403\b/.test(message)) return message;
+  if (/\b429\b/.test(message)) return "Rate limit (429) — wait a moment and try again.";
+  message = message.replace(/^API Request Failed: \d+ [^-]+ - /, "");
+  return message.length > 200 ? message.slice(0, 197) + "..." : message;
+}
+function appendReferenceUrls(current, incoming, limit = 4) {
+  const existing = Array.isArray(current) ? current : [];
+  const added = (Array.isArray(incoming) ? incoming : []).filter(Boolean);
+  if (limit <= 1) return added.length > 0 ? [added[0]] : existing.slice(0, 1);
+  return [...new Set([...existing, ...added])].slice(0, limit);
+}
+function readPendingJobs() {
+  try {
+    const jobs = JSON.parse(localStorage.getItem(PENDING_JOBS_KEY) || "[]");
+    return Array.isArray(jobs) ? jobs.filter(j => j?.jobId && Date.now() - (j.submittedAt || 0) < PENDING_MAX_AGE_MS) : [];
+  } catch { return []; }
+}
+function savePendingJob(job) {
+  try {
+    const next = [...readPendingJobs().filter(j => j.jobId !== job.jobId), { ...job, submittedAt: Date.now() }];
+    localStorage.setItem(PENDING_JOBS_KEY, JSON.stringify(next));
+  } catch {}
+}
+function removePendingJob(jobId) {
+  try {
+    const next = readPendingJobs().filter(j => j.jobId !== jobId);
+    if (next.length) localStorage.setItem(PENDING_JOBS_KEY, JSON.stringify(next));
+    else localStorage.removeItem(PENDING_JOBS_KEY);
+  } catch {}
+}
+function splitNarration(text, max = 180) {
+  const sentences = text.replace(/\s+/g, " ").trim().match(/[\s\S]*?(?:[.!?…؟]+["”’)]*(?=\s|$)|$)/g).filter(Boolean);
+  const out = [""];
+  for (const sentence of sentences) {
+    const pieces = sentence.length > max ? sentence.match(new RegExp("[\\s\\S]{1," + max + "}(?=\\s|$)|\\S{1," + max + "}", "g")) : [sentence];
+    for (const piece of pieces) {
+      if (out[out.length - 1] && out[out.length - 1].length + piece.length > max) out.push("");
+      out[out.length - 1] += piece;
+    }
+  }
+  return out.map(part => part.trim()).filter(Boolean);
+}
+const narrationCache = new Map();
+async function narrateChunked(args) {
+  const chunks = splitNarration(args.text);
+  const context = new AudioContext({ sampleRate: 24000 });
+  const parts = [], segments = [];
+  let offset = 0, model = "";
+  try {
+    for (let i = 0; i < chunks.length; i++) {
+      setStatus("voiceStatus", "Chunk " + (i + 1) + "/" + chunks.length + "…");
+      const request = { chunk: true, text: chunks[i], reference_id: args.reference_id };
+      const key = JSON.stringify(request);
+      let result = narrationCache.get(key);
+      if (!result) {
+        const delays = [4000, 8000];
+        let reqPayload = request;
+        for (let attempt = 0; ; attempt++) {
+          try { result = await tool("voice_generate", reqPayload); break; }
+          catch (error) {
+            if (!/timeout|timed out|abort|fetch|429|5\d\d/i.test(error.message) || attempt >= delays.length) throw error;
+            setStatus("voiceStatus", "Retrying chunk " + (i + 1) + "/" + chunks.length + " (direct TTS, " + (attempt + 1) + "/" + delays.length + ")…", "warn");
+            await new Promise(done => setTimeout(done, delays[attempt]));
+            reqPayload = { ...request, prefer_standard: true };
+          }
+        }
+        narrationCache.set(key, result);
+      }
+      model = result.model_used;
+      const buffer = await context.decodeAudioData(Uint8Array.from(atob(result.base64), c => c.charCodeAt(0)).buffer);
+      let words = result.segments || [];
+      if (!words.length) {
+        const list = chunks[i].split(/\s+/), total = list.join("").length;
+        let at = 0;
+        words = list.map(word => { const start = at; at += buffer.duration * word.length / total; return { text: word, start, end: at }; });
+      }
+      for (const word of words) {
+        const start = offset + word.start, end = offset + Math.min(word.end, buffer.duration);
+        if (end > start) segments.push({ text: word.text, start: Number(start.toFixed(3)), end: Number(end.toFixed(3)) });
+      }
+      parts.push(buffer.getChannelData(0).slice());
+      offset += buffer.duration;
+    }
+  } finally { await context.close(); }
+  const samples = parts.reduce((sum, part) => sum + part.length, 0);
+  const view = new DataView(new ArrayBuffer(44 + samples * 2));
+  const tag = (at, value) => { for (let i = 0; i < 4; i++) view.setUint8(at + i, value.charCodeAt(i)); };
+  tag(0, "RIFF"); view.setUint32(4, 36 + samples * 2, true); tag(8, "WAVE"); tag(12, "fmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  const sr = context.sampleRate || 24000; view.setUint32(24, sr, true); view.setUint32(28, sr * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  tag(36, "data"); view.setUint32(40, samples * 2, true);
+  let position = 44;
+  for (const part of parts) for (const value of part) { view.setInt16(position, Math.max(-1, Math.min(1, value)) * 32767, true); position += 2; }
+  const bytes = new Uint8Array(view.buffer);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  let subtitle = {};
+  if (args.project_id && args.episode_id && segments.length) {
+    try { subtitle = await tool("subtitle_generate", { project_id: args.project_id, episode_id: args.episode_id, language: args.language || "und", lines: segments }); }
+    catch (error) { console.warn("Subtitle save failed", error); }
+  }
+  return { base64: btoa(binary), mime_type: "audio/wav", segments, duration_seconds: offset, model_used: model, word_subtitles_created: Boolean(subtitle.subtitle_id), subtitle_id: subtitle.subtitle_id, subtitle_text: subtitle.subtitle_text || "" };
+}
+async function tool(name, args = {}) {
+  mustConnect();
+  const response = await fetch("/api/tool", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + token() },
+    body: JSON.stringify({ name, arguments: args })
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.ok) throw new Error(data.error || "Worker request failed (" + response.status + ").");
+  return data.result;
+}
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a"); a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+$("connect").addEventListener("click", async () => {
+  try {
+    mustConnect();
+    const result = await tool("health");
+    setStatus("connection", "Connected to Worker " + result.version + "\nD1: " + (result.database ? "OK" : "not available") + "\nImage: " + result.capabilities.image_generation + " · Video: " + result.capabilities.video_generation + " · Voice: " + result.capabilities.speech_generation, result.ok ? "good" : "warn");
+    if (result.capabilities.persistent_default_music) await loadDefaultMusic(true);
+  } catch (error) { setStatus("connection", error.message, "bad"); }
+});
+$("forget").addEventListener("click", () => { $("token").value = ""; setStatus("connection", "Token cleared from the page."); });
+
+$("makeStory").addEventListener("click", async () => {
+  try {
+    if (!$('idea').value.trim()) throw new Error("Enter a story idea first.");
+    $("makeStory").disabled = true; setStatus("storyStatus", "Generating the script…");
+    const result = await tool("story_generate", { prompt: $("idea").value, language: $("language").value, duration_seconds: Number($("duration").value) });
+    projectId = result.project_id; episodeId = result.episode_id; $("script").value = result.script;
+    sceneRows = []; sceneImages.clear(); videoJobs.clear(); subtitleText = ""; voiceBlob = null; voiceSegments = []; $("wordPreview").textContent = "Word-by-word timing will appear here after timestamped speech generation.";
+    $("scenes").replaceChildren(); updateRenderEnabled();
+    $("makePlan").disabled = false; $("saveCharacter").disabled = false; $("makeVoice").disabled = false;
+    setStatus("storyStatus", "Script saved. Project: " + projectId + "\nEpisode: " + episodeId + "\nText model: " + (result.model_used || "openrouter/free"), "good");
+  } catch (error) { setStatus("storyStatus", error.message, "bad"); }
+  finally { $("makeStory").disabled = false; }
+});
+
+$("makePlan").addEventListener("click", async () => {
+  try {
+    if (!projectId || !$("script").value.trim()) throw new Error("Generate or paste a script first.");
+    $("makePlan").disabled = true; setStatus("storyStatus", "Planning the scenes…");
+    const result = await tool("episode_plan", { project_id: projectId, episode_id: episodeId, script: $("script").value, language: $("language").value, duration_seconds: Number($("duration").value), scenes_count: Number($("sceneCount").value) });
+    episodeId = result.episode_id; sceneRows = result.scenes;
+    sceneImages.clear(); videoJobs.clear(); renderScenes(); updateRenderEnabled(); $("makeSubs").disabled = false;
+    setStatus("storyStatus", "Scene plan saved. " + sceneRows.length + " scenes. Episode: " + episodeId, "good");
+  } catch (error) { setStatus("storyStatus", error.message, "bad"); }
+  finally { $("makePlan").disabled = false; }
+});
+
+$("saveCharacter").addEventListener("click", async () => {
+  try {
+    if (!projectId) throw new Error("Generate a story first.");
+    const result = await tool("character_create", { project_id: projectId, episode_id: episodeId, name: $("charName").value, outfit: $("charOutfit").value, description: $("charDescription").value });
+    setStatus("characterStatus", "Character profile saved: " + result.name + "\nVisual prompt:\n" + result.visual_prompt, "good");
+  } catch (error) { setStatus("characterStatus", error.message, "bad"); }
+});
+
+function renderScenes() {
+  const root = $("scenes"); root.replaceChildren();
+  sceneRows.forEach((scene, index) => {
+    const card = document.createElement("div"); card.className = "scene";
+    const title = document.createElement("h3"); title.textContent = "Scene " + (index + 1) + " · " + scene.start + "s–" + scene.end + "s"; card.appendChild(title);
+    const narration = document.createElement("p"); narration.textContent = scene.narration; card.appendChild(narration);
+    const visual = document.createElement("p"); visual.className = "small"; visual.textContent = scene.visual_prompt; card.appendChild(visual);
+    const imageButton = document.createElement("button"); imageButton.textContent = "Generate scene image";
+    imageButton.addEventListener("click", () => generateSceneImage(index, imageButton)); card.appendChild(imageButton);
+    const videoButton = document.createElement("button"); videoButton.textContent = "Submit video job"; videoButton.className = "warning";
+    videoButton.addEventListener("click", () => submitSceneVideo(index, videoButton)); card.appendChild(videoButton);
+    const status = document.createElement("p"); status.className = "small"; status.id = "scene-status-" + index; status.textContent = "Not generated."; card.appendChild(status);
+    const imageHolder = document.createElement("div"); imageHolder.id = "scene-image-" + index; card.appendChild(imageHolder);
+    const videoHolder = document.createElement("div"); videoHolder.id = "scene-video-" + index; card.appendChild(videoHolder);
+    root.appendChild(card);
+  });
+}
+
+let lastImageCallAt = 0;
+
+function sceneActionOnly(scene) {
+  return String(scene?.visual_prompt || "").split(/character consistency locks?\s*:/i)[0].trim();
+}
+
+function selectSceneRefs(scene, refs, mode = "smart") {
+  if (!refs.length || mode === "off") return [];
+  if (mode === "all") return refs.slice(0, 4);
+  const vis = sceneActionOnly(scene).toLowerCase();
+  const picked = [];
+  if (refs[0] && /\b(alex|hero)\b|أليكس|اليكس/.test(vis)) picked.push(refs[0]);
+  if (refs[1] && /\b(mia|sister)\b|ميا|أخت|اخت/.test(vis)) picked.push(refs[1]);
+  if (refs[2] && /\b(dad|father)\b|أب|اب|والد/.test(vis)) picked.push(refs[2]);
+  if (refs[3] && /\b(mom|mother)\b|أم|ام|والد[ةه]/.test(vis)) picked.push(refs[3]);
+  return picked.slice(0, 4);
+}
+
+function sceneMentionsFamily(scene) {
+  const hay = (sceneActionOnly(scene) + " " + (scene?.narration || "")).toLowerCase();
+  return /\b(dad|father|mom|mother|sister|family|parents|son|brother)\b|أب|اب|أم|ام|أخت|اخت|عائلة/.test(hay);
+}
+
+async function generateSceneImage(index, button) {
+  const scene = sceneRows[index]; const statusId = "scene-status-" + index;
+  try {
+    button.disabled = true;
+    const providerVal = ($("imageProvider") && $("imageProvider").value) || "agnes";
+    const refMode = ($("refMode") && $("refMode").value) || "smart";
+    const selectedRefs = selectSceneRefs(scene, refImagesData, refMode);
+    const usingRefs = selectedRefs.length > 0;
+    const styleLock = $("globalStyleLock").value.trim();
+    const familyLock = $("familyLock").value.trim();
+    const familyOnly = $("familyOnlyWhenMentioned") ? $("familyOnlyWhenMentioned").checked : true;
+    const includeFamily = familyLock && (!familyOnly || sceneMentionsFamily(scene));
+    const seedVal = $("globalSeed").value.trim();
+    const stepsVal = Number($("fluxSteps").value || 6);
+    const sizeVal = ($("imageSize") && $("imageSize").value) || "1280x720";
+    const [w, h] = sizeVal.split("x").map(Number);
+    const aspectRatio = (w === h) ? "1:1" : (h > w ? "9:16" : "16:9");
+    const antiCopyGuard = usingRefs
+      ? "Use the attached reference image(s) ONLY for character appearance, face, hair, and outfit colors. DO NOT copy the standing lineup pose, side-by-side layout, or turnaround background. Compose a completely new cinematic scene matching this action: "
+      : "";
+    const scenePrompt = usingRefs ? (scene.visual_prompt || "") : sceneActionOnly(scene);
+    const fullPrompt = [antiCopyGuard + scenePrompt, includeFamily ? familyLock : "", styleLock].filter(Boolean).join(" ").slice(0, 2048);
+    const imgArgs = {
+      project_id: projectId,
+      episode_id: episodeId,
+      scene_id: scene.id || scene.scene_id,
+      provider: providerVal,
+      prompt: fullPrompt,
+      steps: stepsVal,
+      style_lock: false,
+      width: w || 1024,
+      height: h || 1024,
+      aspect_ratio: aspectRatio
+    };
+    if (seedVal !== "") imgArgs.seed = Number(seedVal);
+    if (usingRefs) imgArgs.reference_images = selectedRefs;
+    // Gentle client-side pacing to avoid Agnes 429 rate limits when clicking multiple scenes
+    const gap = Date.now() - lastImageCallAt;
+    if (lastImageCallAt > 0 && gap < 5000) {
+      const waitGap = 5000 - gap;
+      setStatus(statusId, "Waiting " + Math.ceil(waitGap / 1000) + "s to avoid rate limit…", "warn");
+      await new Promise(done => setTimeout(done, waitGap));
+    }
+    setStatus(statusId, usingRefs ? "Generating (" + selectedRefs.length + " smart ref(s) · Agnes)…" : "Generating text-to-image (Agnes)…");
+    let result;
+    const retryDelays = [8000, 15000, 25000];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        lastImageCallAt = Date.now();
+        result = await tool("image_generate", imgArgs);
+        break;
+      } catch (imgErr) {
+        const isRetryable = /429|rate limit|502|503|504|timeout|timed out/i.test(String(imgErr?.message || imgErr));
+        if (!isRetryable || attempt >= retryDelays.length) throw imgErr;
+        const waitMs = retryDelays[attempt];
+        setStatus(statusId, "Provider busy (" + (String(imgErr?.message || "").includes("429") ? "429 rate limit" : "temporary error") + "). Retrying in " + Math.round(waitMs / 1000) + "s (" + (attempt + 1) + "/" + retryDelays.length + ")…", "warn");
+        await new Promise(done => setTimeout(done, waitMs));
+      }
+    }
+    let imageUrl = result.data_url;
+    if (!imageUrl && result.asset_id) {
+      const response = await fetch("/media/" + encodeURIComponent(result.asset_id), { headers: { authorization: "Bearer " + token() } });
+      if (!response.ok) throw new Error("Image is stored but could not be loaded from R2.");
+      imageUrl = URL.createObjectURL(await response.blob());
+    }
+    sceneImages.set(index, imageUrl);
+    const holder = $("scene-image-" + index); holder.replaceChildren();
+    const img = document.createElement("img"); img.src = imageUrl; img.alt = "Generated scene image"; holder.appendChild(img);
+    const save = document.createElement("button"); save.className = "secondary"; save.textContent = "Download image";
+    save.addEventListener("click", () => { const a = document.createElement("a"); a.href = imageUrl; a.download = "scene-" + (index + 1) + ".jpg"; a.click(); }); holder.appendChild(save);
+    setStatus(statusId, "Image created (" + (result.mode || "text_to_image") + " · " + (result.model_used || "flux") + "). " + (result.persisted ? "Saved in R2." : "Temporary response only."), "good");
+    updateRenderEnabled();
+  } catch (error) { setStatus(statusId, formatErrorMessage(error, "Image generation failed"), "bad"); }
+  finally { button.disabled = false; }
+}
+
+async function submitSceneVideo(index, button) {
+  const scene = sceneRows[index]; const statusId = "scene-status-" + index;
+  try {
+    if (!$('chargeAck').checked) throw new Error("Tick the billing acknowledgement after checking Agnes account pricing.");
+    button.disabled = true; setStatus(statusId, "Submitting Agnes job…");
+    const publicFrameUrl = $("publicFrameUrl").value.trim();
+    const stableSceneId = scene.id || scene.scene_id;
+    const retryNum = videoRetryCounts.get(index) || 0;
+    const key = (projectId + ":" + episodeId + ":" + stableSceneId + (retryNum ? ":r" + retryNum : "")).slice(0, 160);
+    const cleanVideoPrompt = sceneActionOnly(scene) || scene.visual_prompt;
+    const args = { project_id: projectId, episode_id: episodeId, scene_id: stableSceneId, prompt: cleanVideoPrompt, seconds: Math.min(12, Math.max(4, Math.round(scene.end - scene.start))), aspect_ratio: "16:9", idempotency_key: key, confirm_possible_charges: true };
+    let modeNote = "";
+    if (publicFrameUrl) {
+      if (!publicFrameUrl.startsWith("https://")) throw new Error("The Agnes keyframe URL must start with https:// and be publicly reachable.");
+      args.mode = "keyframe"; args.first_frame = publicFrameUrl;
+    } else {
+      args.mode = "text";
+      if (sceneImages.has(index)) modeNote = "Your generated image is local to this browser, not a public URL. This job uses text-to-video. Add a public HTTPS image URL above to use keyframe mode.\n";
+    }
+    const result = await tool("video_submit", args); videoJobs.set(index, result.job_id);
+    const isFailed = String(result.status || "").toLowerCase() === "failed";
+    if (!isFailed) savePendingJob({ jobId: result.job_id, sceneIndex: index, sceneId: stableSceneId });
+    else { removePendingJob(result.job_id); videoRetryCounts.set(index, retryNum + 1); }
+    const errLine = result.error ? "\nReason: " + formatErrorMessage(result.error, "Unknown Agnes error") : "";
+    setStatus(statusId, modeNote + "Agnes job: " + result.job_id + "\nStatus: " + result.status + errLine + (isFailed ? "\nTap Submit video job again to retry." : ""), isFailed ? "bad" : (result.reused ? "warn" : "good"));
+    button.textContent = isFailed ? "Retry video job" : "Submit video job";
+    if (!isFailed) {
+      const poll = document.createElement("button"); poll.className = "secondary"; poll.textContent = "Check video status"; poll.addEventListener("click", () => pollSceneVideo(index, poll));
+      $("scene-video-" + index).replaceChildren(poll);
+    }
+  } catch (error) { setStatus(statusId, error.message, "bad"); }
+  finally { button.disabled = false; }
+}
+
+async function pollSceneVideo(index, button) {
+  const jobId = videoJobs.get(index);
+  try {
+    button.disabled = true; const result = await tool("video_status", { job_id: jobId });
+    const st = String(result.status || "").toLowerCase();
+    const isDone = JOB_SUCCESS_STATUSES.has(st);
+    const isFail = JOB_FAILURE_STATUSES.has(st);
+    if (isDone || isFail) removePendingJob(jobId);
+    setStatus("scene-status-" + index, "Video status: " + result.status + (result.url ? "\n" + result.url : ""), isDone ? "good" : (isFail ? "bad" : "warn"));
+    if (result.url) {
+      const holder = $("scene-video-" + index); holder.replaceChildren();
+      const link = document.createElement("a"); link.href = result.url; link.target = "_blank"; link.rel = "noopener noreferrer"; link.textContent = "Open / download Agnes video clip"; holder.appendChild(link);
+    }
+  } catch (error) { setStatus("scene-status-" + index, formatErrorMessage(error, "Status check failed"), "bad"); }
+  finally { button.disabled = false; }
+}
+
+$("makeVoice").addEventListener("click", async () => {
+  try {
+    const sourceText = $("narrationText").value.trim() || $("script").value.trim();
+    if (!episodeId || !sourceText) throw new Error("Generate a script or enter narration text first.");
+    $("makeVoice").disabled = true; setStatus("voiceStatus", "Generating speech and word-level timestamps…");
+    const text = sourceText.slice(0, 5000);
+    const language = $("language").value === "English" ? "en" : "ar";
+    const args = { project_id: projectId, episode_id: episodeId, text, format: "opus", language, word_timestamps: true };
+    if ($("voiceRef").value.trim()) args.reference_id = $("voiceRef").value.trim();
+    voiceBlob = null;
+    const result = await narrateChunked(args);
+    if (result.base64) {
+      const binary = atob(result.base64); const bytes = new Uint8Array(binary.length); for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      voiceBlob = new Blob([bytes], { type: result.mime_type || "audio/ogg; codecs=opus" });
+      if (voiceObjectUrl) URL.revokeObjectURL(voiceObjectUrl);
+      voiceObjectUrl = URL.createObjectURL(voiceBlob); $("voicePreview").src = voiceObjectUrl; $("voicePreview").classList.remove("hidden");
+    } else if (result.asset_id) {
+      const response = await fetch("/media/" + encodeURIComponent(result.asset_id), { headers: { authorization: "Bearer " + token() } });
+      if (!response.ok) throw new Error("Speech was saved in R2, but the browser could not retrieve the audio asset (HTTP " + response.status + " ). Check the MEDIA binding and token.");
+      voiceBlob = await response.blob();
+      if (voiceObjectUrl) URL.revokeObjectURL(voiceObjectUrl);
+      voiceObjectUrl = URL.createObjectURL(voiceBlob); $("voicePreview").src = voiceObjectUrl; $("voicePreview").classList.remove("hidden");
+    }
+    if (!voiceBlob || !voiceBlob.size) throw new Error("The speech provider returned no playable audio file.");
+    voiceSegments = Array.isArray(result.segments) ? result.segments : [];
+    subtitleText = result.subtitle_text || "";
+    if (subtitleText) {
+      $("downloadSrt").disabled = false;
+      setStatus("subsStatus", result.subtitle_error ? "Word timings received; SRT storage failed: " + result.subtitle_error + ". Press Create subtitles to retry." : "Word-by-word SRT generated automatically from Fish Audio’s timestamps. " + voiceSegments.length + " timed words.", result.subtitle_error ? "warn" : "good");
+    } else {
+      $("downloadSrt").disabled = true;
+      setStatus("subsStatus", voiceSegments.length ? (result.subtitle_error ? "Word timings received, but subtitle storage failed: " + result.subtitle_error + ". Press Create subtitles to retry." : "Word timings received, but the automatic SRT was not saved. Press Create subtitles.") : "Fish Audio returned audio but no word alignment. Use scene-timed subtitles as a fallback.", "warn");
+    }
+    setStatus("voiceStatus", "Speech generated. Model: s3-pro-free (WAV). Word timings: " + voiceSegments.length + ". The WAV narration is preserved; word timings are separate alignment data.", "good");
+    const save = document.createElement("button"); save.className = "secondary"; save.textContent = "Download narration WAV"; save.onclick = () => downloadBlob(voiceBlob, "narration.wav"); $("voiceStatus").appendChild(save);
+  } catch (error) { setStatus("voiceStatus", formatErrorMessage(error, "Narration failed"), "bad"); }
+  finally { $("makeVoice").disabled = false; }
+});
+
+$("voicePreview").addEventListener("timeupdate", () => {
+  const currentTime = $("voicePreview").currentTime;
+  const active = voiceSegments.find(segment => currentTime >= segment.start && currentTime < segment.end);
+  $("wordPreview").textContent = active ? active.text : "Waiting for next spoken word…";
+});
+
+$("makeSubs").addEventListener("click", async () => {
+  try {
+    if (!episodeId || !sceneRows.length) throw new Error("Plan the scenes first.");
+    $("makeSubs").disabled = true; setStatus("subsStatus", "Creating synchronized subtitle file…");
+    const lines = voiceSegments.length
+      ? voiceSegments
+      : sceneRows.map(scene => ({ start: scene.start, end: scene.end, text: scene.narration }));
+    const result = await tool("subtitle_generate", { project_id: projectId, episode_id: episodeId, language: $("language").value === "English" ? "en" : "ar", lines });
+    subtitleText = result.subtitle_text; $("downloadSrt").disabled = false;
+    setStatus("subsStatus", (voiceSegments.length ? "Word-by-word" : "Scene-timed fallback") + " SRT saved. " + result.cues + " cues. " + result.subtitle_id, "good");
+  } catch (error) { setStatus("subsStatus", error.message, "bad"); }
+  finally { $("makeSubs").disabled = false; }
+});
+$("downloadSrt").addEventListener("click", () => { if (subtitleText) downloadBlob(new Blob(["\uFEFF" + subtitleText], { type: "application/x-subrip;charset=utf-8" }), "subtitles.srt"); });
+
+async function loadDefaultMusic(quiet = false) {
+  try {
+    const response = await fetch("/api/music/default", { headers: { authorization: "Bearer " + token() } });
+    if (response.status === 404) {
+      if (!quiet) setStatus("musicStatus", "No saved default music exists in R2 yet. Select the original MP3 and press Save as default music.", "warn");
+      return false;
+    }
+    if (!response.ok) throw new Error((await response.text()).slice(0, 300) || "Could not load saved music.");
+    defaultMusicBlob = await response.blob();
+    setStatus("musicStatus", "Saved default music loaded from R2 (" + (defaultMusicBlob.size / 1024 / 1024).toFixed(1) + " MiB). It will be used when no local music file is selected.", "good");
+    return true;
+  } catch (error) {
+    if (!quiet) setStatus("musicStatus", error.message, "bad");
+    return false;
+  }
+}
+
+$("loadDefaultMusic").addEventListener("click", async () => { await loadDefaultMusic(false); });
+$("saveDefaultMusic").addEventListener("click", async () => {
+  try {
+    const file = $("music").files[0];
+    if (!file) throw new Error("Select your original music MP3 first.");
+    if (file.size > 25 * 1024 * 1024) throw new Error("Music file exceeds the 25 MiB R2 upload limit.");
+    if (!file.type.startsWith("audio/")) throw new Error("Choose an audio file.");
+    $("saveDefaultMusic").disabled = true; setStatus("musicStatus", "Uploading the unchanged original music file to R2…");
+    const response = await fetch("/api/music/default", {
+      method: "PUT",
+      headers: { authorization: "Bearer " + token(), "content-type": file.type || "audio/mpeg" },
+      body: file
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result.ok) throw new Error(result.error || "Music upload failed (" + response.status + ").");
+    defaultMusicBlob = file;
+    setStatus("musicStatus", "Default music saved in R2. Size: " + (file.size / 1024 / 1024).toFixed(1) + " MiB. The file was stored without changing its audio content.", "good");
+  } catch (error) { setStatus("musicStatus", error.message, "bad"); }
+  finally { $("saveDefaultMusic").disabled = false; }
+});
+
+function updateRenderEnabled() {
+  const hasVideo = $("clips").files.length > 0;
+  const hasImage = sceneImages.size > 0;
+  $("renderMp4").disabled = !(hasVideo || hasImage);
+}
+$("clips").addEventListener("change", () => {
+  const count = $("clips").files.length;
+  updateRenderEnabled();
+  setStatus("renderStatus", count ? count + " video clip(s) selected. These replace the first scenes in order; generated still images fill any remaining scenes." : (sceneImages.size ? "No video clips selected. Generated scene images will be used as still-image segments." : "Generate scene images or choose video files first."));
+});
+
+async function loadFFmpeg() {
+  if (ffmpegInstance) return ffmpegInstance;
+  setStatus("renderStatus", "Loading FFmpeg WebAssembly…");
+  const { FFmpeg } = await import("/assets/ffmpeg/index.js");
+  const ffmpeg = new FFmpeg();
+  ffmpeg.on("log", ({ message }) => { if (message) $("renderStatus").textContent = message.slice(-500); });
+  ffmpeg.on("progress", ({ progress }) => { $("renderProgress").value = Math.max(0, Math.min(100, Math.round(progress * 100))); });
+  await ffmpeg.load({ classWorkerURL: "/assets/ffmpeg/worker.js", coreURL: "/assets/ffmpeg/core.js", wasmURL: "/assets/ffmpeg/core.wasm" });
+  ffmpegInstance = ffmpeg; return ffmpeg;
+}
+
+$("renderMp4").addEventListener("click", async () => {
+  const videoFiles = [...$("clips").files];
+  const imageCount = sceneImages.size;
+  if (!videoFiles.length && !imageCount) return;
+  const totalVideoBytes = videoFiles.reduce((sum, file) => sum + file.size, 0);
+  if (videoFiles.length > 30 || videoFiles.some(file => file.size > 50 * 1024 * 1024) || totalVideoBytes > 150 * 1024 * 1024) { setStatus("renderStatus", "Selected video clips exceed the phone-safe limits (50 MiB per clip, 150 MiB total, maximum 30 clips). Use shorter/lower-resolution clips.", "bad"); return; }
+  if ($("music").files[0] && $("music").files[0].size > 25 * 1024 * 1024) { setStatus("renderStatus", "Background music exceeds the phone-safe limit of 25 MiB. Select a smaller audio file.", "bad"); return; }
+  if (sceneRows.length && videoFiles.length > sceneRows.length) { setStatus("renderStatus", "There are more video clips than planned scenes. Remove extra clips or reduce the scene count.", "bad"); return; }
+  $("renderMp4").disabled = true; $("renderProgress").value = 0;
+  try {
+    const ffmpeg = await loadFFmpeg();
+    const fetchFile = async (file) => new Uint8Array(await file.arrayBuffer());
+    const concatLines = [];
+    const height = Number($("outputResolution").value);
+    const width = height === 480 ? 854 : 1280;
+    const sceneCount = sceneRows.length || Math.max(videoFiles.length, imageCount);
+    if (!sceneCount) throw new Error("No scenes or media found.");
+    for (let i = 0; i < sceneCount; i++) {
+      setStatus("renderStatus", "Preparing scene " + (i + 1) + " / " + sceneCount + "…");
+      const normalized = "scene_" + i + ".mp4";
+      const videoFile = videoFiles[i] || null;
+      const imageUrl = sceneImages.get(i) || null;
+      if (videoFile) {
+        const inputName = "source_" + i + ".bin";
+        await ffmpeg.writeFile(inputName, await fetchFile(videoFile));
+        const videoDuration = sceneRows[i] ? Math.max(1, Number(sceneRows[i].end) - Number(sceneRows[i].start)) : null;
+        const videoArgs = ["-i", inputName, "-an", "-vf", "scale=" + width + ":" + height + ":force_original_aspect_ratio=decrease,pad=" + width + ":" + height + ":(ow-iw)/2:(oh-ih)/2:black,fps=30,format=yuv420p"];
+        if (videoDuration) videoArgs.push("-t", String(videoDuration));
+        videoArgs.push("-c:v", "libx264", "-preset", "ultrafast", "-crf", "29", "-threads", "1", "-movflags", "+faststart", normalized);
+        await ffmpeg.exec(videoArgs);
+        await ffmpeg.deleteFile(inputName);
+      } else if (imageUrl) {
+        const imageBlob = await (await fetch(imageUrl)).blob();
+        const inputName = "still_" + i + ".jpg";
+        const duration = sceneRows[i] ? Math.max(1, Number(sceneRows[i].end) - Number(sceneRows[i].start)) : 5;
+        await ffmpeg.writeFile(inputName, await fetchFile(imageBlob));
+        await ffmpeg.exec(["-loop", "1", "-framerate", "30", "-t", String(duration), "-i", inputName, "-vf", "scale=" + width + ":" + height + ":force_original_aspect_ratio=decrease,pad=" + width + ":" + height + ":(ow-iw)/2:(oh-ih)/2:black,fps=30,format=yuv420p", "-t", String(duration), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "29", "-threads", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart", normalized]);
+        await ffmpeg.deleteFile(inputName);
+      } else {
+        throw new Error("Scene " + (i + 1) + " has neither an uploaded video clip nor a generated image. Add a clip or generate that scene image.");
+      }
+      concatLines.push("file '" + normalized + "'");
+    }
+    await ffmpeg.writeFile("concat.txt", new TextEncoder().encode(concatLines.join("\n")));
+    setStatus("renderStatus", "Joining normalized scene clips…");
+    await ffmpeg.exec(["-f", "concat", "-safe", "0", "-i", "concat.txt", "-c", "copy", "-movflags", "+faststart", "joined.mp4"]);
+    // Release the many intermediate scene files before audio muxing; this matters on Android.
+    for (let i = 0; i < sceneCount; i++) { try { await ffmpeg.deleteFile("scene_" + i + ".mp4"); } catch { /* already removed */ } }
+    try { await ffmpeg.deleteFile("concat.txt"); } catch { /* ignore cleanup failure */ }
+
+    const voiceName = "voice.wav";
+    const localMusicFile = $("music").files[0] || null;
+    const musicBlob = localMusicFile || defaultMusicBlob;
+    const hasVoice = Boolean(voiceBlob);
+    const hasMusic = Boolean(musicBlob);
+    if (hasVoice) await ffmpeg.writeFile(voiceName, new Uint8Array(await voiceBlob.arrayBuffer()));
+    if (hasMusic) await ffmpeg.writeFile("music.input", new Uint8Array(await musicBlob.arrayBuffer()));
+    const embedSubtitles = Boolean(subtitleText && $("includeSubtitles").checked);
+    if (embedSubtitles) await ffmpeg.writeFile("captions.srt", new TextEncoder().encode(subtitleText));
+    const targetDuration = sceneRows.length ? Math.max(...sceneRows.map(scene => Number(scene.end) || 0)) : 120;
+    const fadeDuration = Math.min(3, Math.max(0.5, targetDuration / 8));
+    const fadeStart = Math.max(0, targetDuration - fadeDuration);
+    const musicVolume = Math.max(0.05, Math.min(0.35, Number($("musicVolume").value || 18) / 100));
+
+    function buildFinalArgs(withSubtitles, useDucking) {
+      const args = ["-i", "joined.mp4"];
+      if (hasVoice) args.push("-i", voiceName);
+      if (hasMusic) args.push("-stream_loop", "-1", "-i", "music.input");
+      if (withSubtitles) args.push("-i", "captions.srt");
+      const filters = [];
+      if (hasVoice && hasMusic) {
+        filters.push("[1:a]aresample=44100,apad,atrim=duration=" + targetDuration + "[voice]");
+        filters.push("[2:a]aresample=44100,volume=" + musicVolume + ",afade=t=in:st=0:d=1,afade=t=out:st=" + fadeStart + ":d=" + fadeDuration + ",atrim=duration=" + targetDuration + "[music]");
+        if (useDucking) {
+          filters.push("[music][voice]sidechaincompress=threshold=0.035:ratio=8:attack=20:release=450[ducked]");
+          filters.push("[voice][ducked]amix=inputs=2:duration=first:dropout_transition=2[aout]");
+        } else {
+          filters.push("[voice][music]amix=inputs=2:duration=first:dropout_transition=2[aout]");
+        }
+      } else if (hasVoice) {
+        filters.push("[1:a]aresample=44100,apad,atrim=duration=" + targetDuration + "[aout]");
+      } else if (hasMusic) {
+        filters.push("[1:a]aresample=44100,volume=" + musicVolume + ",afade=t=in:st=0:d=1,afade=t=out:st=" + fadeStart + ":d=" + fadeDuration + ",atrim=duration=" + targetDuration + "[aout]");
+      }
+      if (filters.length) args.push("-filter_complex", filters.join(";"), "-map", "0:v:0", "-map", "[aout]", "-c:a", "aac", "-b:a", "160k");
+      else args.push("-map", "0:v:0", "-an");
+      if (withSubtitles) {
+        const subtitleInputIndex = 1 + (hasVoice ? 1 : 0) + (hasMusic ? 1 : 0);
+        args.push("-map", subtitleInputIndex + ":s:0", "-c:s", "mov_text");
+      }
+      args.push("-c:v", "copy", "-shortest", "-movflags", "+faststart", "final.mp4");
+      return args;
+    }
+
+    const attempts = embedSubtitles
+      ? [
+          { subtitles: true, ducking: true },
+          { subtitles: true, ducking: false },
+          { subtitles: false, ducking: true },
+          { subtitles: false, ducking: false }
+        ]
+      : [
+          { subtitles: false, ducking: true },
+          { subtitles: false, ducking: false }
+        ];
+    let rendered = false;
+    let lastRenderError = null;
+    for (let i = 0; i < attempts.length; i++) {
+      const attempt = attempts[i];
+      try {
+        try { await ffmpeg.deleteFile("final.mp4"); } catch { /* first attempt has no output yet */ }
+        if (i > 0) setStatus("renderStatus", "Retrying MP4 export with reduced optional audio/subtitle features…", "warn");
+        await ffmpeg.exec(buildFinalArgs(attempt.subtitles, attempt.ducking));
+        rendered = true;
+        break;
+      } catch (error) {
+        lastRenderError = error;
+        if (i === attempts.length - 1) throw error;
+      }
+    }
+    if (!rendered) throw lastRenderError || new Error("FFmpeg could not create the final MP4.");
+    setStatus("renderStatus", hasVoice && hasMusic ? "Mixing voice with ducked background music and packaging the MP4…" : "Packaging the MP4…");
+    const output = await ffmpeg.readFile("final.mp4");
+    const blob = new Blob([output], { type: "video/mp4" });
+    for (const name of ["joined.mp4", "voice.wav", "music.input", "captions.srt", "final.mp4"]) { try { await ffmpeg.deleteFile(name); } catch { /* optional cleanup */ } }
+    if (outputUrl) URL.revokeObjectURL(outputUrl);
+    outputUrl = URL.createObjectURL(blob); $("outputPreview").src = outputUrl; $("outputPreview").classList.remove("hidden");
+    $("downloadMp4").href = outputUrl; $("downloadMp4").classList.remove("hidden");
+    $("renderProgress").value = 100;
+    setStatus("renderStatus", "MP4 created successfully in the browser. Size: " + (blob.size / 1024 / 1024).toFixed(1) + " MiB. Download it now; this file is not saved permanently in D1 or the Worker.", "good");
+  } catch (error) {
+    if (ffmpegInstance) {
+      for (const name of ["joined.mp4", "concat.txt", "voice.wav", "music.input", "captions.srt", "final.mp4"]) { try { await ffmpegInstance.deleteFile(name); } catch { /* ignore cleanup errors */ } }
+      for (let i = 0; i < 30; i++) { try { await ffmpegInstance.deleteFile("scene_" + i + ".mp4"); } catch { /* ignore cleanup errors */ } try { await ffmpegInstance.deleteFile("source_" + i + ".bin"); } catch { /* ignore cleanup errors */ } try { await ffmpegInstance.deleteFile("still_" + i + ".jpg"); } catch { /* ignore cleanup errors */ } }
+    }
+    setStatus("renderStatus", "Rendering failed: " + error.message + "\nTry 480p, fewer clips, smaller source videos, and keep this page open. The browser may have run out of memory or the FFmpeg core may not contain a required codec.", "bad");
+  } finally { $("renderMp4").disabled = false; }
+});
+
+async function compressRefImage(file, maxSide = 768) {
+  const dataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Could not read image file."));
+    reader.readAsDataURL(file);
+  });
+  const img = await new Promise((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("Invalid image file: " + file.name));
+    el.src = dataUrl;
+  });
+  const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+  const tw = Math.max(64, Math.round(img.width * scale));
+  const th = Math.max(64, Math.round(img.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = tw; canvas.height = th;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(img, 0, 0, tw, th);
+  return canvas.toDataURL("image/jpeg", 0.85);
+}
+
+if ($("refImages")) {
+  $("refImages").addEventListener("change", async (ev) => {
+    try {
+      const files = Array.from(ev.target.files || []).slice(0, 4);
+      if (!files.length) return;
+      setStatus("refStatus", "Preparing " + files.length + " reference image(s)…");
+      const incoming = [];
+      for (const file of files) {
+        incoming.push(await compressRefImage(file, 768));
+      }
+      refImagesData = appendReferenceUrls(refImagesData, incoming, 4);
+      setStatus("refStatus", "Ready: " + refImagesData.length + "/4 reference sheet(s) loaded (smart per-scene mode active).", "good");
+    } catch (err) {
+      refImagesData = [];
+      setStatus("refStatus", err.message, "bad");
+    }
+  });
+}
+if ($("clearRefImages")) {
+  $("clearRefImages").addEventListener("click", () => {
+    refImagesData = [];
+    if ($("refImages")) $("refImages").value = "";
+    setStatus("refStatus", "No reference images loaded (uses fast text-to-image).");
+  });
+}
