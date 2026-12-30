@@ -1,4 +1,0 @@
-Worker: worker.js
-Version: 9.1.1
-Bytes: 127757
-SHA-256: bca6a72e954ab1579b1e7805b04362dd5161e1eaec20f0668bf799ced6b8acb6
