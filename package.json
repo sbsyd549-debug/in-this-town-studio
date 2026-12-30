@@ -1,0 +1,14 @@
+{
+  "name": "in-this-town-studio",
+  "version": "9.7.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "check": "node --check worker.js",
+    "test": "node tests.mjs",
+    "verify": "npm run check && npm test"
+  }
+}
