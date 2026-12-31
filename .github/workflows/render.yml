@@ -65,12 +65,17 @@ jobs:
           enable_xfade = data.get("enable_xfade", True)
           enable_progress_bar = data.get("enable_progress_bar", True)
           enable_hook_banner = data.get("enable_hook_banner", True)
-          hook_text = (str(data.get("hook_text") or data.get("title") or "IN THIS TOWN...").strip().upper())[:38]
+          raw_hook = str(data.get("hook_text") or data.get("title") or "").strip().upper()
+          if not raw_hook or re.search(r"[0-9A-F]{6,}-[0-9A-F]{4,}", raw_hook):
+              raw_hook = "IN THIS TOWN..."
+          hook_text = raw_hook[:38]
           hook_safe = hook_text.replace("\\", "").replace(":", "\\:").replace("'", "").replace("%", "")
+          font_file = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+          font_opt = f"fontfile={font_file}:" if pathlib.Path(font_file).exists() else ""
           banner_vf = (
               f",drawbox=x=iw*0.08:y=ih*0.06:w=iw*0.84:h=68:color=#0F172A@0.92:t=fill:enable='between(t,0,3.5)',"
               f"drawbox=x=iw*0.08:y=ih*0.06:w=iw*0.84:h=68:color=#FACC15@1.0:t=4:enable='between(t,0,3.5)',"
-              f"drawtext=text='{hook_safe}':fontcolor=white:fontsize=30:x=(w-text_w)/2:y=ih*0.06+19:enable='between(t,0,3.5)'"
+              f"drawtext={font_opt}text='{hook_safe}':fontcolor=white:fontsize=30:x=(w-text_w)/2:y=h*0.06+19:enable='between(t,0,3.5)'"
               if enable_hook_banner else ""
           )
           music_url = data.get("music_url") or ""
@@ -194,8 +199,24 @@ jobs:
                       fetch(sc["voice_url"], vp)
                       vd = probe_dur(vp)
                       if vd > 0.2:
-                          dur = max(dur, vd + 0.25)
-                          voice_path = vp
+                          # Keep tight sync to planned scene slot: gently speed up only if slightly long (max 1.18x)
+                          target_voice_max = max(2.2, dur - 0.12)
+                          if vd > target_voice_max and vd / target_voice_max <= 1.18:
+                              speed = vd / target_voice_max
+                              vp_fit = work / f"voice_{i}_fit.mp3"
+                              try:
+                                  subprocess.check_call([
+                                      "ffmpeg", "-y", "-i", str(vp),
+                                      "-filter:a", f"atempo={speed:.4f}",
+                                      "-c:a", "libmp3lame", "-q:a", "2", str(vp_fit)
+                                  ])
+                                  voice_path = vp_fit
+                              except Exception:
+                                  dur = max(dur, vd + 0.15)
+                                  voice_path = vp
+                          else:
+                              dur = max(dur, vd + 0.15)
+                              voice_path = vp
                   except Exception as e:
                       print(f"Voice fetch failed for scene {i}: {e}")
               elif narr:
