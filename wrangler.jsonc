@@ -3,7 +3,7 @@
   "$schema": "https://developers.cloudflare.com/workers/wrangler/config-schema.json",
   "name": "in-this-town-studio",
   "main": "worker.js",
-  "compatibility_date": "2026-12-30",
+  "compatibility_date": "2026-12-29",
   "workers_dev": true,
   "keep_vars": true,
   "ai": {
