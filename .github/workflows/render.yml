@@ -163,6 +163,36 @@ jobs:
                       frames += struct.pack("<h", int(max(-1.0, min(1.0, s)) * 32767))
                   wf.writeframes(bytes(frames))
 
+          def make_pop(path, sr=44100, dur=0.14):
+              n = int(sr * dur)
+              with wave.open(str(path), "w") as wf:
+                  wf.setnchannels(1)
+                  wf.setsampwidth(2)
+                  wf.setframerate(sr)
+                  frames = bytearray()
+                  for i in range(n):
+                      t = i / sr
+                      freq = 420.0 + 1800.0 * t
+                      env = math.exp(-26.0 * t)
+                      s = math.sin(2 * math.pi * freq * t) * env * 0.35
+                      frames += struct.pack("<h", int(max(-1.0, min(1.0, s)) * 32767))
+                  wf.writeframes(bytes(frames))
+
+          def make_boom(path, sr=44100, dur=0.55):
+              n = int(sr * dur)
+              with wave.open(str(path), "w") as wf:
+                  wf.setnchannels(1)
+                  wf.setsampwidth(2)
+                  wf.setframerate(sr)
+                  frames = bytearray()
+                  for i in range(n):
+                      t = i / sr
+                      freq = 115.0 * math.exp(-3.8 * t) + 38.0
+                      env = math.exp(-5.0 * t)
+                      s = math.sin(2 * math.pi * freq * t) * env * 0.32
+                      frames += struct.pack("<h", int(max(-1.0, min(1.0, s)) * 32767))
+                  wf.writeframes(bytes(frames))
+
           def find_openverse_bgm(query, dest):
               q = urllib.parse.quote(query)
               url = f"https://api.openverse.org/v1/audio/?q={q}&license=cc0&page_size=5"
@@ -243,13 +273,19 @@ jobs:
                       print(f"Edge-TTS fallback skipped for scene {i}: {e}")
 
               frames = max(60, int(round(dur * 30)))
-              if i % 2 == 0:
+              mode = i % 4
+              if mode == 0:
                   zp = f"zoompan=z='min(zoom+0.0008,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps=30"
-              else:
+              elif mode == 1:
                   zp = f"zoompan=z='if(lte(zoom,1.0),1.12,max(1.0,zoom-0.0008))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps=30"
+              elif mode == 2:
+                  zp = f"zoompan=z='1.10':x='(iw-iw/zoom)*(on/{max(1, frames)})':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps=30"
+              else:
+                  zp = f"zoompan=z='1.10':x='(iw-iw/zoom)*(1-on/{max(1, frames)})':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps=30"
 
               seg_path = work / f"seg_{i}.mp4"
-              vf = f"scale={w*2}:{h*2}:force_original_aspect_ratio=increase,crop={w*2}:{h*2},{zp},format=yuv420p"
+              roblox_grade = "eq=saturation=1.14:contrast=1.06:brightness=0.015,unsharp=5:5:0.45:5:5:0.0"
+              vf = f"scale={w*2}:{h*2}:force_original_aspect_ratio=increase,crop={w*2}:{h*2},{zp},{roblox_grade},format=yuv420p"
 
               cmd = ["ffmpeg", "-y", "-loop", "1", "-i", str(img_path)]
               if voice_path:
@@ -372,11 +408,19 @@ jobs:
               try:
                   cmd_sfx = ["ffmpeg", "-y", "-i", str(audio_mixed), "-i", str(ding_wav)]
                   fc_parts = ["[1:a]adelay=120|120[d]"]
-                  mix_labels = ["[0:a]", "[d]"]
+                  boom_wav = work / "boom.wav"
+                  make_boom(boom_wav)
+                  pop_wav = work / "pop.wav"
+                  make_pop(pop_wav)
+                  cmd_sfx += ["-i", str(boom_wav), "-i", str(pop_wav)]
+                  trouble_ms = max(600, int(round(total_dur * 0.35 * 1000)))
+                  idea_ms = max(1200, int(round(total_dur * 0.64 * 1000)))
+                  fc_parts += [f"[2:a]adelay={trouble_ms}|{trouble_ms}[bm]", f"[3:a]adelay={idea_ms}|{idea_ms}[pp]"]
+                  mix_labels = ["[0:a]", "[d]", "[bm]", "[pp]"]
                   for ci, ct in enumerate(cut_times[:10]):
                       ms = max(200, int(round(ct * 1000)) - 150)
                       cmd_sfx += ["-i", str(whoosh_wav)]
-                      idx = ci + 2
+                      idx = ci + 4
                       fc_parts.append(f"[{idx}:a]adelay={ms}|{ms}[w{ci}]")
                       mix_labels.append(f"[w{ci}]")
                   fc_parts.append(f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0[aout]")
@@ -396,7 +440,8 @@ jobs:
                   voice_wav = work / "voice_only.wav"
                   subprocess.check_call(["ffmpeg", "-y", "-i", str(merged), "-vn", "-ac", "1", "-ar", "16000", str(voice_wav)])
                   model = WhisperModel("base", device="cpu", compute_type="int8")
-                  segs, _ = model.transcribe(str(voice_wav), word_timestamps=True)
+                  script_hint = " ".join((s.get("narration") or "") for s in scenes)[:400].strip()
+                  segs, _ = model.transcribe(str(voice_wav), word_timestamps=True, initial_prompt=script_hint or None)
                   words = []
                   for s in segs:
                       for wd in (s.words or []):
@@ -405,13 +450,15 @@ jobs:
                               words.append((float(wd.start), float(wd.end), txt))
                   if words:
                       font_size = 54 if aspect == "9:16" else 42
-                      margin_v = 190 if aspect == "9:16" else 52
+                      margin_v = 360 if aspect == "9:16" else 56
+                      margin_l = 60 if aspect == "9:16" else 36
+                      margin_r = 120 if aspect == "9:16" else 36
                       header = (
                           "[Script Info]\nScriptType: v4.00+\n"
                           f"PlayResX: {w}\nPlayResY: {h}\n\n"
                           "[V4+ Styles]\n"
                           "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding\n"
-                          f"Style: Default,{font_name},{font_size},&H0000FFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,2,2,24,24,{margin_v},1\n\n"
+                          f"Style: Default,{font_name},{font_size},&H0000FFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,2,2,{margin_l},{margin_r},{margin_v},1\n\n"
                           "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
                       )
                       lines = []
@@ -420,18 +467,25 @@ jobs:
                           chunk = words[idx:idx+group]
                           st = chunk[0][0]
                           en = max(st + 0.25, chunk[-1][1])
-                          # Highlight active word using karaoke \k tags
-                          kparts = []
-                          for ws, we, wt in chunk:
-                              cs = max(1, int(round((we - ws) * 100)))
-                              safe = wt.replace("{", "").replace("}", "")
-                              kparts.append(f"{{\\kf{cs}}}{safe}")
-                          lines.append(f"Dialogue: 0,{ass_time(st)},{ass_time(en)},Default,,0,0,0,,{' '.join(kparts)}")
+                          # Viral Shorts pop-scale active word highlight (112% yellow active word + crisp white inactive words)
+                          safe_words = [wt.replace("{", "").replace("}", "").replace("\\", "") for _, _, wt in chunk]
+                          for wi, (ws, we, _) in enumerate(chunk):
+                              seg_st = ws
+                              seg_en = chunk[wi + 1][0] if wi + 1 < len(chunk) else max(ws + 0.12, we)
+                              if seg_en <= seg_st:
+                                  seg_en = seg_st + 0.10
+                              parts = []
+                              for wj, sw in enumerate(safe_words):
+                                  if wj == wi:
+                                      parts.append(f"{{\\1c&H0000FFFF&\\fscx112\\fscy112}}{sw}{{\\r}}")
+                                  else:
+                                      parts.append(f"{{\\1c&H00FFFFFF&}}{sw}")
+                              lines.append(f"Dialogue: 0,{ass_time(seg_st)},{ass_time(seg_en)},Default,,0,0,0,,{' '.join(parts)}")
                       ass_path.write_text(header + "\n".join(lines), encoding="utf-8")
                       subprocess.check_call([
                           "ffmpeg", "-y", "-i", str(audio_final),
-                          "-vf", ((f"ass={ass_path},drawbox=x=0:y=ih-8:w='iw*t/{total_dur:.3f}':h=8:color=yellow@0.9:t=fill" if enable_progress_bar else f"ass={ass_path}") + banner_vf),
-                          "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "copy",
+                          "-vf", ((f"ass={ass_path},drawbox=x=0:y=ih-8:w='iw*t/{total_dur:.3f}':h=8:color=yellow@0.9:t=fill" if enable_progress_bar else f"ass={ass_path}") + banner_vf + f",fade=t=out:st={max(0.5, total_dur - 0.45):.3f}:d=0.45"),
+                          "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "copy", "-movflags", "+faststart",
                           str(out_mp4)
                       ])
                       burned = True
@@ -457,18 +511,29 @@ jobs:
           thumb_path = out_dir / "thumbnail.jpg"
           if first_img and first_img.exists():
               try:
-                  from PIL import Image, ImageDraw, ImageFont
+                  from PIL import Image, ImageDraw, ImageFont, ImageEnhance
                   im = Image.open(first_img).convert("RGB").resize((1280, 720))
+                  im = ImageEnhance.Color(im).enhance(1.18)
+                  im = ImageEnhance.Contrast(im).enhance(1.12)
+                  overlay = Image.new("RGBA", im.size, (0, 0, 0, 0))
+                  od = ImageDraw.Draw(overlay)
+                  od.rectangle([(0, 540), (1280, 720)], fill=(0, 0, 0, 155))
+                  im = Image.alpha_composite(im.convert("RGBA"), overlay).convert("RGB")
                   draw = ImageDraw.Draw(im)
                   try:
-                      font = ImageFont.truetype(font_file or "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 64)
+                      font = ImageFont.truetype(font_file or "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 68)
                   except Exception:
                       font = ImageFont.load_default()
                   label = raw_title.upper()[:28]
-                  draw.text((48, 590), label, font=font, fill=(255, 230, 0), stroke_width=5, stroke_fill=(0, 0, 0))
-                  im.save(thumb_path, "JPEG", quality=92)
+                  draw.text((48, 588), label, font=font, fill=(255, 230, 0), stroke_width=6, stroke_fill=(0, 0, 0))
+                  im.save(thumb_path, "JPEG", quality=94)
               except Exception as e:
                   print(f"Thumbnail generation skipped: {e}")
+
+          try:
+              (out_dir / "chapters.txt").write_text("\n".join(chapters) + "\n", encoding="utf-8")
+          except Exception:
+              pass
 
           meta = {
               "title": raw_title,
@@ -589,13 +654,7 @@ jobs:
               raise SystemExit(0)
 
           # Uses Buffer's 2026 GraphQL API (https://api.buffer.com). Note: attach final media URL/asset ID once hosted or approved.
-          mutation = """
-          mutation CreateIdea($input: CreateIdeaInput!) {
-            createIdea(input: $input) {
-              ... on Idea { id }
-            }
-          }
-          """
+          mutation = """ mutation CreateIdea($input: CreateIdeaInput!) { createIdea(input: $input) { ... on Idea { id } } } """
           r = requests.post(
               "https://api.buffer.com",
               headers={"Authorization": f"Bearer {os.environ['BUFFER_API_KEY']}", "Content-Type": "application/json"},
