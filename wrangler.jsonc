@@ -1,0 +1,22 @@
+
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/config-schema.json",
+  "name": "in-this-town-studio",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-29",
+  "workers_dev": true,
+  "keep_vars": true,
+  "ai": {
+    "binding": "AI"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "claude-supervisor-db",
+      "database_id": "c86f632c-0904-4ddf-b829-a1f4ca2e66fa"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}
