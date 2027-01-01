@@ -517,8 +517,8 @@ jobs:
           thumb_path = out_dir / "thumbnail.jpg"
           if first_img and first_img.exists():
               try:
-                  from PIL import Image, ImageDraw, ImageFont, ImageEnhance
-                  im = Image.open(first_img).convert("RGB").resize((1280, 720))
+                  from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageOps
+                  im = ImageOps.fit(Image.open(first_img).convert("RGB"), (1280, 720), method=Image.LANCZOS)
                   im = ImageEnhance.Color(im).enhance(1.18)
                   im = ImageEnhance.Contrast(im).enhance(1.12)
                   overlay = Image.new("RGBA", im.size, (0, 0, 0, 0))
